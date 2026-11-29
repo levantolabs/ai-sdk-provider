@@ -1,6 +1,6 @@
 {
   "name": "@levanto/ai-sdk-provider",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Levanto provider for the Vercel AI SDK: Sage decisions and extraction, and Levanto's LLMs.",
   "license": "MIT",
   "author": "Levanto",

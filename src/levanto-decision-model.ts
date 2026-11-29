@@ -10,7 +10,10 @@ import {
 } from '@ai-sdk/provider';
 import {
   combineHeaders,
+  convertUint8ArrayToBase64,
   createJsonResponseHandler,
+  detectMediaType,
+  isFullMediaType,
   lazySchema,
   parseProviderOptions,
   postJsonToApi,
@@ -22,7 +25,12 @@ import {
 } from '@ai-sdk/provider-utils';
 import { USER_AGENT } from './version';
 import * as z from 'zod/v4';
-import { levantoFailedResponseHandler, systemOneResponseSchema } from './levanto-api';
+import {
+  decisionsResponseSchema,
+  levantoFailedResponseHandler,
+  systemOneResponseSchema,
+  type DecisionsResponse,
+} from './levanto-api';
 
 export type LevantoDecisionModelId = 'sage-latest' | 'levanto-sage-2' | (string & {});
 
@@ -51,6 +59,10 @@ export type LevantoModelConfig = {
 };
 
 const MAX_QUESTIONS = 64;
+/** With an image, calls go to `POST /v1/decisions`, which has tighter limits. */
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+const IMAGE_MAX_CHOICES = 20;
+const IMAGE_MAX_LEVELS = 10;
 
 type DecideOptions = Parameters<DecisionModelV4['doDecide']>[0];
 type DecideResult = Awaited<ReturnType<DecisionModelV4['doDecide']>>;
@@ -95,6 +107,10 @@ export class LevantoDecisionModel implements DecisionModelV4 {
     if (reasoningMode) options.reasoning = reasoningMode;
     for (const key of ['grounding', 'tags', 'sort'] as const) {
       if (levantoOptions[key] !== undefined) options[key] = levantoOptions[key] as JSONValue;
+    }
+
+    if (state.some(part => part.type === 'file')) {
+      return this.decideWithImage({ state, questions, ids, options, warnings, headers, abortSignal });
     }
 
     const body: Record<string, unknown> = {
@@ -149,6 +165,187 @@ export class LevantoDecisionModel implements DecisionModelV4 {
       },
     };
   }
+
+  /** A state with an image goes to `POST /v1/decisions` (OpenAI's Decisions shape). */
+  private async decideWithImage({
+    state,
+    questions,
+    ids,
+    options,
+    warnings,
+    headers,
+    abortSignal,
+  }: {
+    state: DecideOptions['state'];
+    questions: DecideOptions['questions'];
+    ids: string[];
+    options: Record<string, JSONValue>;
+    warnings: SharedV4Warning[];
+    headers: DecideOptions['headers'];
+    abortSignal: DecideOptions['abortSignal'];
+  }): Promise<DecideResult> {
+    const unsupported = (['grounding', 'tags', 'sort'] as const).filter(key => options[key] !== undefined);
+    if (unsupported.length > 0) {
+      throw new UnsupportedFunctionalityError({
+        functionality: `Levanto ${unsupported.join(', ')} with an image through the AI SDK (use POST /decide)`,
+      });
+    }
+    if (options.reasoning !== undefined && options.reasoning !== 'off') {
+      warnings.push({ type: 'unsupported', feature: 'reasoning', details: 'Not available on calls with an image.' });
+    }
+
+    const { value: response, rawValue, responseHeaders } = await postJsonToApi({
+      url: `${this.config.baseURL}/v1/decisions`,
+      headers: withUserAgentSuffix(combineHeaders(await resolve(this.config.headers), headers), USER_AGENT),
+      body: {
+        model: this.modelId,
+        input: [{ role: 'user', content: toDecisionsContent(state) }],
+        questions: ids.map(id => toDecisionsQuestion(id, questions[id])),
+      },
+      failedResponseHandler: levantoFailedResponseHandler,
+      successfulResponseHandler: createJsonResponseHandler(zodSchema(decisionsResponseSchema)),
+      abortSignal,
+      fetch: this.config.fetch,
+    });
+
+    const byName = new Map(response.answers.map(answer => [answer.name, answer]));
+    const answers: Record<string, DecisionModelV4Answer> = {};
+    const confidence: JSONObject = {};
+    for (const id of ids) {
+      const raw = byName.get(id);
+      if (raw === undefined) {
+        throw new InvalidResponseDataError({ data: rawValue, message: `Levanto returned no answer for question "${id}".` });
+      }
+      answers[id] = fromDecisionsAnswer(id, questions[id].type, raw, rawValue);
+      if (typeof raw.confidence === 'number') confidence[id] = raw.confidence;
+    }
+
+    return {
+      answers,
+      usage: {
+        inputTokens: response.usage?.input_tokens ?? undefined,
+        outputTokens: response.usage?.output_tokens ?? undefined,
+      },
+      warnings,
+      providerMetadata: { levanto: { confidence } },
+      response: {
+        modelId: response.model ?? this.modelId,
+        headers: responseHeaders,
+        body: rawValue,
+      },
+    };
+  }
+}
+
+function toText(input: JSONValue): string {
+  return typeof input === 'string' ? input : JSON.stringify(input);
+}
+
+/** The state as one user message: text, JSON and a single image as a `data:` URI. */
+export function toDecisionsContent(state: DecideOptions['state']): JSONObject[] {
+  let images = 0;
+  return state.map(part => {
+    if (part.type === 'text') return { type: 'input_text', text: part.text };
+    if (part.type === 'json') {
+      const v = part.value;
+      const objects = Array.isArray(v) ? v.length > 0 && v.every(isObject) : isObject(v);
+      return objects ? { type: 'input_json', data: v as JSONObject } : { type: 'input_text', text: JSON.stringify(v) };
+    }
+    if (++images > 1) {
+      throw new InvalidArgumentError({ argument: 'state', message: 'Levanto decisions take one image per call.' });
+    }
+    if (part.data.type !== 'data') {
+      throw new UnsupportedFunctionalityError({ functionality: `Levanto decision file input: ${part.mediaType} (${part.data.type})` });
+    }
+    const data = part.data.data;
+    const mediaType = isFullMediaType(part.mediaType) ? part.mediaType : detectMediaType({ data, topLevelType: 'image' });
+    if (!IMAGE_TYPES.includes(mediaType ?? '')) {
+      throw new UnsupportedFunctionalityError({
+        functionality: `Levanto decision file type ${part.mediaType} (send a PNG, JPEG or WebP image)`,
+      });
+    }
+    const base64 = typeof data === 'string' ? data : convertUint8ArrayToBase64(data);
+    return { type: 'input_image', image_url: `data:${mediaType};base64,${base64}` };
+  });
+}
+
+function isObject(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function toDecisionsQuestion(id: string, question: DecideOptions['questions'][string]): JSONObject {
+  const instructions = question.instructions == null ? '' : toText(question.instructions as JSONValue);
+  switch (question.type) {
+    case 'boolean': {
+      const text = [
+        instructions || undefined,
+        question.criteria?.true == null ? undefined : `True when: ${toText(question.criteria.true as JSONValue)}`,
+        question.criteria?.false == null ? undefined : `False when: ${toText(question.criteria.false as JSONValue)}`,
+      ].filter(t => t !== undefined);
+      return { type: 'predicate', name: id, instructions: text.join('\n') };
+    }
+    case 'choice': {
+      const entries = Object.entries(question.criteria);
+      if (entries.length < 2 || entries.length > IMAGE_MAX_CHOICES) {
+        throw new InvalidArgumentError({
+          argument: `questions.${id}.criteria`,
+          message: `Levanto choice questions with an image take 2 to ${IMAGE_MAX_CHOICES} options.`,
+        });
+      }
+      return {
+        type: 'choice',
+        name: id,
+        instructions,
+        choices: entries.map(([value, description]) =>
+          description == null ? { value } : { value, description: toText(description as JSONValue) },
+        ),
+      };
+    }
+    case 'score': {
+      const levels = question.criteria;
+      if (levels.length < 2 || levels.length > IMAGE_MAX_LEVELS || levels.some(level => level == null)) {
+        throw new InvalidArgumentError({
+          argument: `questions.${id}.criteria`,
+          message: `Levanto score questions with an image take 2 to ${IMAGE_MAX_LEVELS} levels, none of them null.`,
+        });
+      }
+      return {
+        type: 'score',
+        name: id,
+        instructions,
+        levels: levels.map((description, index) => ({ label: String(index), description: toText(description as JSONValue) })),
+      };
+    }
+    default:
+      throw new UnsupportedFunctionalityError({ functionality: `Levanto decision question type: ${question.type}` });
+  }
+}
+
+function fromDecisionsAnswer(
+  id: string,
+  type: 'boolean' | 'choice' | 'score' | 'box',
+  raw: DecisionsResponse['answers'][number],
+  body: unknown,
+): DecisionModelV4Answer {
+  const bad = () =>
+    new InvalidResponseDataError({ data: body, message: `Levanto returned an unexpected answer for question "${id}".` });
+  if (raw.type === 'refusal') return { type: 'refusal' };
+  const probabilities = raw.probabilities
+    ? Object.fromEntries(raw.probabilities.map(p => [String(p.value), p.probability]))
+    : undefined;
+  switch (type) {
+    case 'boolean':
+      if (raw.type !== 'predicate' || typeof raw.probability !== 'number') throw bad();
+      return { type: 'boolean', probability: raw.probability };
+    case 'choice':
+      if (raw.type !== 'choice' || raw.choice == null) throw bad();
+      return { type: 'choice', choice: String(raw.choice), probabilities };
+    case 'score':
+      if (raw.type !== 'score' || typeof raw.score !== 'number') throw bad();
+      return { type: 'score', score: raw.score, probabilities };
+    default:
+      throw bad();
+  }
 }
 
 /** The AI SDK's reasoning effort, as Levanto's reasoning mode. */
@@ -158,11 +355,6 @@ export function mapReasoning(reasoning: DecideOptions['reasoning']): 'off' | 'on
 }
 
 export function toSystemOneState(state: DecideOptions['state']): JSONValue {
-  if (state.some(part => part.type === 'file')) {
-    throw new UnsupportedFunctionalityError({
-      functionality: 'Levanto decisions with files or images through the AI SDK (use POST /decide for images)',
-    });
-  }
   if (state.length === 1 && state[0].type === 'json') {
     const value = state[0].value;
     if (typeof value === 'string' || (value !== null && typeof value === 'object')) return value;

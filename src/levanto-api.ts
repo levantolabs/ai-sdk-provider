@@ -2,14 +2,16 @@ import { createJsonErrorResponseHandler } from '@ai-sdk/provider-utils';
 import * as z from 'zod/v4';
 
 /**
- * Levanto errors are either `application/problem+json` (`title`, `detail`,
- * `code`) or a validation body whose `detail` is a list of `{ msg }`.
+ * Levanto errors are `application/problem+json` (`title`, `detail`, `code`),
+ * a validation body whose `detail` is a list of `{ msg }`, or, on the
+ * OpenAI- and OpenRouter-shaped routes, `{ error: { message } }`.
  */
 const levantoErrorSchema = z.looseObject({
   title: z.string().nullish(),
   detail: z.unknown().nullish(),
-  code: z.string().nullish(),
+  code: z.union([z.string(), z.number()]).nullish(),
   message: z.string().nullish(),
+  error: z.looseObject({ message: z.string().nullish() }).nullish(),
 });
 
 export type LevantoErrorData = z.infer<typeof levantoErrorSchema>;
@@ -25,9 +27,10 @@ export function levantoErrorMessage(error: LevantoErrorData): string {
       .filter((m): m is string => !!m);
     if (parts.length > 0) text = parts.join('; ');
   }
-  text ??= error.message ?? error.title ?? undefined;
-  if (text && error.code) return `${text} (${error.code})`;
-  return text ?? error.code ?? 'Levanto request failed';
+  text ??= error.error?.message ?? error.message ?? error.title ?? undefined;
+  const code = typeof error.code === 'string' ? error.code : undefined;
+  if (text && code) return `${text} (${code})`;
+  return text ?? code ?? 'Levanto request failed';
 }
 
 export const levantoFailedResponseHandler = createJsonErrorResponseHandler({
@@ -51,40 +54,60 @@ export const systemOneResponseSchema = z.looseObject({
 
 export type SystemOneResponse = z.infer<typeof systemOneResponseSchema>;
 
-const extractCandidate = z.looseObject({
-  value: z.unknown(),
-  text: z.string().nullish(),
-  start: z.number().nullish(),
-  end: z.number().nullish(),
-  probability: z.number().nullish(),
+const usageSchema = z
+  .looseObject({
+    input_tokens: z.number().nullish(),
+    output_tokens: z.number().nullish(),
+  })
+  .nullish();
+
+const span = z.array(z.number().nullable()).nullish();
+
+/** `POST /api/alpha/extractions`: offsets are `[start, end)` in Unicode code points. */
+export const extractionsResponseSchema = z.looseObject({
+  model: z.string().nullish(),
+  answers: z.record(
+    z.string(),
+    z.union([
+      z.looseObject({
+        type: z.literal('list'),
+        value: z.array(z.unknown()).nullish(),
+        spans: z.array(span).nullish(),
+        confidences: z.array(z.number().nullable()).nullish(),
+      }),
+      z.looseObject({
+        type: z.string(),
+        value: z.unknown().optional(),
+        guess: z.unknown().optional(),
+        p_null: z.number().nullish(),
+        confidence: z.number().nullish(),
+        span,
+        currency: z.string().nullish(),
+      }),
+    ]),
+  ),
+  usage: usageSchema,
 });
 
-export type ExtractCandidate = z.infer<typeof extractCandidate>;
+export type ExtractionsResponse = z.infer<typeof extractionsResponseSchema>;
 
-const extractResult = z.union([
-  z.looseObject({ values: z.array(extractCandidate) }),
-  extractCandidate.extend({
-    probabilities: z.array(extractCandidate).nullish(),
-    parse_error: z.unknown().nullish(),
-  }),
-]);
-
-export type ExtractResult = z.infer<typeof extractResult>;
-
-export const extractResponseSchema = z.looseObject({
-  values: z.record(z.string(), z.unknown()),
-  results: z.record(z.string(), extractResult),
-  meta: z
-    .looseObject({
-      model: z.string().nullish(),
-      usage: z
-        .looseObject({
-          input_tokens: z.number().nullish(),
-          output_tokens: z.number().nullish(),
-        })
+/** `POST /v1/decisions`, OpenAI's Decisions shape. */
+export const decisionsResponseSchema = z.looseObject({
+  model: z.string().nullish(),
+  answers: z.array(
+    z.looseObject({
+      type: z.string(),
+      name: z.string().nullish(),
+      probability: z.number().nullish(),
+      choice: z.union([z.string(), z.boolean()]).nullish(),
+      score: z.number().nullish(),
+      confidence: z.number().nullish(),
+      probabilities: z
+        .array(z.looseObject({ value: z.union([z.string(), z.number(), z.boolean()]), probability: z.number() }))
         .nullish(),
-    })
-    .nullish(),
+    }),
+  ),
+  usage: usageSchema,
 });
 
-export type ExtractResponse = z.infer<typeof extractResponseSchema>;
+export type DecisionsResponse = z.infer<typeof decisionsResponseSchema>;

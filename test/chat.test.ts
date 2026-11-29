@@ -1,4 +1,4 @@
-import { generateText, Output } from 'ai';
+import { generateText, Output, streamText } from 'ai';
 import { z } from 'zod';
 import { describe, expect, it } from 'vitest';
 import { createLevanto } from '../src';
@@ -41,6 +41,25 @@ describe('language model', () => {
     });
     expect(calls[0].body.response_format).toMatchObject({ type: 'json_schema', json_schema: { schema: { type: 'object' } } });
     expect(result.output).toEqual({ name: 'Rome' });
+  });
+
+  it('puts usage.cost in providerMetadata.levanto.cost', async () => {
+    const { fetch } = mockFetch(() => ({ body: { ...completion, usage: { ...completion.usage, cost: 0.000012 } } }));
+    const result = await generateText({ model: createLevanto({ apiKey: KEY, fetch })('auto'), prompt: 'x' });
+    expect(result.providerMetadata?.levanto?.cost).toBe(0.000012);
+  });
+
+  it('puts usage.cost in providerMetadata when streaming', async () => {
+    const chunks = [
+      { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' } }] },
+      { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4, cost: 0.00002 } },
+    ];
+    const sse = chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n';
+    const fetch = (async () => new Response(sse, { headers: { 'content-type': 'text/event-stream' } })) as typeof globalThis.fetch;
+    const result = streamText({ model: createLevanto({ apiKey: KEY, fetch })('auto'), prompt: 'x' });
+    expect(await result.text).toBe('ok');
+    expect((await result.providerMetadata)?.levanto?.cost).toBe(0.00002);
   });
 
   it('honours LEVANTO_BASE_URL', async () => {
