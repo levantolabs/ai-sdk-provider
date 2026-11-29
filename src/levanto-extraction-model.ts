@@ -7,6 +7,7 @@ import {
   type Experimental_ExtractionModelV4Field as ExtractionModelV4Field,
   type Experimental_ExtractionModelV4Source as ExtractionModelV4Source,
   type JSONObject,
+  type JSONValue,
   type SharedV4Warning,
 } from '@ai-sdk/provider';
 import {
@@ -18,34 +19,27 @@ import {
   zodSchema,
 } from '@ai-sdk/provider-utils';
 import { USER_AGENT } from './version';
-import {
-  extractResponseSchema,
-  levantoFailedResponseHandler,
-  type ExtractCandidate,
-  type ExtractResult,
-} from './levanto-api';
+import { extractionsResponseSchema, levantoFailedResponseHandler } from './levanto-api';
 import type { LevantoModelConfig } from './levanto-decision-model';
 
 export type LevantoExtractionModelId = 'sage-latest' | 'levanto-sage-2' | (string & {});
 
 type ExtractOptions = Parameters<ExtractionModelV4['doExtract']>[0];
 type ExtractResultV4 = Awaited<ReturnType<ExtractionModelV4['doExtract']>>;
-type DurationUnit = NonNullable<Extract<ExtractionModelV4Field, { type: 'duration' }>['unit']>;
 
 /** Separator between state parts in the text Sage reads. */
 export const PART_SEPARATOR = '\n\n';
-const MAX_FIELDS = 64;
+const MAX_FIELDS = 256;
 
-const CURRENCY_SYMBOLS: Record<string, string> = { $: 'USD', '€': 'EUR', '£': 'GBP', '¥': 'JPY', '₹': 'INR', '₩': 'KRW' };
-
-const SECONDS: Record<DurationUnit, number> = {
-  seconds: 1,
-  minutes: 60,
-  hours: 3600,
-  days: 86400,
-  weeks: 7 * 86400,
-  months: 30 * 86400,
-  years: 365 * 86400,
+/** The keys each field type sends; anything else is dropped with a warning. */
+const FIELD_KEYS: Record<string, readonly string[]> = {
+  text: [],
+  date: [],
+  time: [],
+  datetime: [],
+  number: ['unit', 'integer', 'decimals'],
+  duration: ['unit', 'integer', 'decimals'],
+  list: ['items', 'integer', 'decimals'],
 };
 
 export class LevantoExtractionModel implements ExtractionModelV4 {
@@ -77,9 +71,6 @@ export class LevantoExtractionModel implements ExtractionModelV4 {
     }
 
     const warnings: SharedV4Warning[] = [];
-    if (referenceDate != null) {
-      warnings.push({ type: 'unsupported', feature: 'referenceDate', details: 'Levanto returns only what the text states.' });
-    }
     if (maxOutputTokens != null) warnings.push({ type: 'unsupported', feature: 'maxOutputTokens' });
     if (reasoning != null && reasoning !== 'provider-default') warnings.push({ type: 'unsupported', feature: 'reasoning' });
     for (const key of Object.keys(providerOptions?.levanto ?? {})) {
@@ -87,19 +78,19 @@ export class LevantoExtractionModel implements ExtractionModelV4 {
     }
 
     const { content, parts } = joinState(state);
-    const extract: JSONObject = {};
-    for (const id of ids) {
-      const { spec, warning } = toExtractSpec(fields[id]);
-      extract[id] = spec;
-      if (warning) warnings.push({ type: 'unsupported', feature: `fields.${id}.${warning}` });
-    }
+    const body: JSONObject = {
+      model: this.modelId,
+      state: content,
+      fields: Object.fromEntries(ids.map(id => [id, toFieldSpec(id, fields[id], warnings)])),
+    };
+    if (referenceDate != null) body.reference_date = referenceDate;
 
     const { value: response, rawValue, responseHeaders } = await postJsonToApi({
-      url: `${this.config.baseURL}/v1/extract`,
+      url: `${this.config.baseURL}/api/alpha/extractions`,
       headers: withUserAgentSuffix(combineHeaders(await resolve(this.config.headers), headers), USER_AGENT),
-      body: { content, extract },
+      body,
       failedResponseHandler: levantoFailedResponseHandler,
-      successfulResponseHandler: createJsonResponseHandler(zodSchema(extractResponseSchema)),
+      successfulResponseHandler: createJsonResponseHandler(zodSchema(extractionsResponseSchema)),
       abortSignal,
       fetch: this.config.fetch,
     });
@@ -107,13 +98,12 @@ export class LevantoExtractionModel implements ExtractionModelV4 {
     const answers: Record<string, ExtractionModelV4Answer> = {};
     const currency: JSONObject = {};
     for (const id of ids) {
-      const result = response.results[id];
-      if (result === undefined) {
-        throw new InvalidResponseDataError({ data: rawValue, message: `Levanto returned no result for field "${id}".` });
+      const raw = response.answers[id];
+      if (raw === undefined) {
+        throw new InvalidResponseDataError({ data: rawValue, message: `Levanto returned no answer for field "${id}".` });
       }
-      const { answer, currencyCode } = toAnswer(fields[id], result, parts);
-      answers[id] = answer;
-      if (currencyCode !== undefined) currency[id] = currencyCode;
+      answers[id] = toAnswer(fields[id], raw as RawAnswer, parts);
+      if ('currency' in raw && typeof raw.currency === 'string') currency[id] = raw.currency;
     }
 
     const levanto: JSONObject = {};
@@ -122,13 +112,13 @@ export class LevantoExtractionModel implements ExtractionModelV4 {
     return {
       answers,
       usage: {
-        inputTokens: response.meta?.usage?.input_tokens ?? undefined,
-        outputTokens: response.meta?.usage?.output_tokens ?? undefined,
+        inputTokens: response.usage?.input_tokens ?? undefined,
+        outputTokens: response.usage?.output_tokens ?? undefined,
       },
       warnings,
       providerMetadata: Object.keys(levanto).length > 0 ? { levanto } : undefined,
       response: {
-        modelId: response.meta?.model ?? this.modelId,
+        modelId: response.model ?? this.modelId,
         headers: responseHeaders,
         body: rawValue,
       },
@@ -147,7 +137,7 @@ export function joinState(state: ExtractOptions['state']): { content: string; pa
   let offset = 0;
   state.forEach((part, index) => {
     if (part.type === 'file') {
-      throw new UnsupportedFunctionalityError({ functionality: 'Levanto extraction from files or images through the AI SDK' });
+      throw new UnsupportedFunctionalityError({ functionality: 'Levanto extraction from files or images (send text)' });
     }
     const text = part.type === 'text' ? part.text : typeof part.value === 'string' ? part.value : JSON.stringify(part.value);
     if (parts.length > 0) {
@@ -162,161 +152,114 @@ export function joinState(state: ExtractOptions['state']): { content: string; pa
   return { content, parts };
 }
 
-function definition(field: ExtractionModelV4Field): string {
-  const { instructions } = field;
-  if (instructions == null) return '';
-  return typeof instructions === 'string' ? instructions : JSON.stringify(instructions);
-}
-
-export function currencyOf(unit: string | undefined): string | undefined {
-  if (unit == null) return undefined;
-  const u = unit.trim();
-  if (CURRENCY_SYMBOLS[u]) return CURRENCY_SYMBOLS[u];
-  return /^[A-Z]{3}$/.test(u) ? u : undefined;
-}
-
-export function toExtractSpec(field: ExtractionModelV4Field): { spec: JSONObject | JSONObject[]; warning?: string } {
-  const def = definition(field);
-  switch (field.type) {
-    case 'text':
-    case 'date':
-    case 'time':
-    case 'datetime':
-      return { spec: { type: field.type, definition: def } };
-    case 'duration':
-      return { spec: { type: 'duration', definition: def } };
-    case 'number': {
-      if (currencyOf(field.unit)) return { spec: { type: 'money', definition: def } };
-      return {
-        spec: { type: field.integer ? 'integer' : 'decimal', definition: def },
-        warning: field.unit != null ? 'unit' : undefined,
-      };
-    }
-    case 'list': {
-      const type = field.items === 'number' ? (field.integer ? 'integer' : 'decimal') : field.items;
-      return { spec: [{ type, definition: def }] };
-    }
-    default:
-      throw new UnsupportedFunctionalityError({
-        functionality: `Levanto extraction field type: ${(field as { type: string }).type}`,
-      });
+/** The AI SDK field as Levanto's field spec: the same shape, with only the keys Levanto reads. */
+export function toFieldSpec(id: string, field: ExtractionModelV4Field, warnings: SharedV4Warning[]): JSONObject {
+  const keys = FIELD_KEYS[field.type];
+  if (keys === undefined) {
+    throw new UnsupportedFunctionalityError({ functionality: `Levanto extraction field type: ${field.type}` });
   }
+  const spec: JSONObject = { type: field.type };
+  const { instructions } = field;
+  if (instructions != null) spec.instructions = typeof instructions === 'string' ? instructions : JSON.stringify(instructions);
+  const source = field as unknown as Record<string, JSONValue | undefined>;
+  for (const key of keys) if (source[key] !== undefined) spec[key] = source[key] as JSONValue;
+  // The AI SDK returns durations as a number of seconds when no unit is given.
+  if (field.type === 'duration' && spec.unit === undefined) spec.unit = 'seconds';
+  for (const key of Object.keys(source)) {
+    if (key !== 'type' && key !== 'instructions' && !keys.includes(key) && source[key] !== undefined) {
+      warnings.push({ type: 'unsupported', feature: `fields.${id}.${key}` });
+    }
+  }
+  return spec;
 }
 
 // --- response ------------------------------------------------------------
 
-type Converted = { ok: true; value: string | number; currency?: string | null } | { ok: false; guess?: string | number; currency?: string | null };
+type Span = readonly (number | null)[] | null | undefined;
+type RawAnswer = {
+  type: string;
+  value?: unknown;
+  guess?: unknown;
+  p_null?: number | null;
+  confidence?: number | null;
+  span?: Span;
+  spans?: Span[] | null;
+  confidences?: (number | null)[] | null;
+};
 
-/** Sage's value for a field, in the AI SDK's type for it. */
-export function convertValue(field: ExtractionModelV4Field, raw: unknown): Converted {
-  if (raw == null) return { ok: false };
+function toAnswer(field: ExtractionModelV4Field, raw: RawAnswer, parts: PartSpan[]): ExtractionModelV4Answer {
+  if (raw.type === 'refusal') return { type: 'refusal' };
+
+  if (field.type === 'list') {
+    const item = (field.items === 'number' ? { type: 'number', integer: field.integer, decimals: field.decimals } : { type: field.items }) as ExtractionModelV4Field;
+    const values: (string | number)[] = [];
+    const items: { confidence?: number; source?: ExtractionModelV4Source }[] = [];
+    (Array.isArray(raw.value) ? raw.value : []).forEach((value, i) => {
+      if (!isValue(item, value)) return;
+      values.push(value as string | number);
+      items.push({ confidence: probability(raw.confidences?.[i]), source: sourceOf(raw.spans?.[i], parts) });
+    });
+    return values.length > 0
+      ? { type: 'list', value: values as string[] | number[], items }
+      : { type: 'list', value: null };
+  }
+
+  const value = isValue(field, raw.value) ? raw.value : null;
+  const guess = isValue(field, raw.guess) ? raw.guess : (value ?? undefined);
+  return {
+    type: field.type,
+    value,
+    guess,
+    pNull: probability(raw.p_null),
+    confidence: value === null ? undefined : probability(raw.confidence),
+    source: guess === undefined ? undefined : sourceOf(raw.span, parts),
+  } as ExtractionModelV4Answer;
+}
+
+/** Whether `value` is a valid answer value for `field`, as the AI SDK checks it. */
+function isValue(field: ExtractionModelV4Field, value: unknown): boolean {
   switch (field.type) {
     case 'text':
+      return typeof value === 'string';
+    case 'number':
+    case 'duration':
+      return (
+        typeof value === 'number' &&
+        Number.isFinite(value) &&
+        (!field.integer || Number.isInteger(value)) &&
+        (field.decimals === undefined || Number(value.toFixed(field.decimals)) === value) &&
+        (field.type === 'number' || value >= 0)
+      );
     case 'date':
+      return isDate(value);
     case 'time':
+      return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(value);
     case 'datetime':
-      return typeof raw === 'string' ? { ok: true, value: raw } : { ok: false };
-    case 'number': {
-      const wanted = currencyOf(field.unit);
-      if (wanted) {
-        if (typeof raw !== 'object') return { ok: false };
-        const { amount, currency } = raw as { amount?: unknown; currency?: unknown };
-        if (typeof amount !== 'number') return { ok: false };
-        const stated = typeof currency === 'string' ? currency : null;
-        const value = round(amount, field.integer ? 0 : field.decimals);
-        if (stated !== null && stated !== wanted) return { ok: false, guess: value, currency: stated };
-        return { ok: true, value, currency: stated };
-      }
-      return typeof raw === 'number' ? { ok: true, value: round(raw, field.integer ? 0 : field.decimals) } : { ok: false };
-    }
-    case 'duration': {
-      if (typeof raw !== 'string') return { ok: false };
-      const value = durationIn(raw, field.unit ?? 'seconds');
-      if (value === undefined) return { ok: false };
-      return { ok: true, value: round(value, field.integer ? 0 : field.decimals) };
-    }
-    case 'list': {
-      if (field.items === 'number') {
-        return typeof raw === 'number' ? { ok: true, value: round(raw, field.integer ? 0 : field.decimals) } : { ok: false };
-      }
-      return typeof raw === 'string' ? { ok: true, value: raw } : { ok: false };
-    }
+      return (
+        typeof value === 'string' &&
+        /^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)?$/.test(value) &&
+        isDate(value.slice(0, 10))
+      );
     default:
-      return { ok: false };
+      return false;
   }
 }
 
-function toAnswer(
-  field: ExtractionModelV4Field,
-  result: ExtractResult,
-  parts: PartSpan[],
-): { answer: ExtractionModelV4Answer; currencyCode?: string | null } {
-  if (field.type === 'list') {
-    const items = 'values' in result && Array.isArray(result.values) ? result.values : [];
-    const values: (string | number)[] = [];
-    const meta: { confidence?: number; source?: ExtractionModelV4Source }[] = [];
-    for (const item of items) {
-      const c = convertValue(field, item.value);
-      if (!c.ok) continue;
-      values.push(c.value);
-      meta.push({ confidence: item.probability ?? undefined, source: sourceOf(item, parts) });
-    }
-    return {
-      answer: {
-        type: 'list',
-        value: values.length > 0 ? (values as string[] | number[]) : null,
-        items: values.length > 0 ? meta : undefined,
-      },
-    };
-  }
-
-  const single = result as ExtractCandidate & { probabilities?: ExtractCandidate[] | null };
-  const candidates = single.probabilities ?? [];
-  const nullEntry = candidates.find(c => c.value == null);
-  const pNull = nullEntry?.probability ?? (single.value == null && single.start == null ? single.probability ?? undefined : undefined);
-
-  const converted = convertValue(field, single.value);
-  if (converted.ok) {
-    return {
-      answer: {
-        type: field.type,
-        value: converted.value,
-        guess: converted.value,
-        pNull,
-        confidence: single.probability ?? undefined,
-        source: sourceOf(single, parts),
-      } as ExtractionModelV4Answer,
-      currencyCode: converted.currency,
-    };
-  }
-
-  // No value: absent, too close to call, or not in the requested currency.
-  let guess = converted.guess;
-  let currencyCode = converted.currency;
-  let source: ExtractionModelV4Source | undefined;
-  if (guess === undefined) {
-    const best = candidates
-      .filter(c => c.value != null)
-      .sort((a, b) => (b.probability ?? 0) - (a.probability ?? 0))[0];
-    if (best) {
-      const c = convertValue(field, best.value);
-      guess = c.ok ? c.value : c.guess;
-      currencyCode = c.currency;
-      source = sourceOf(best, parts);
-    }
-  } else {
-    source = sourceOf(single, parts);
-  }
-  return {
-    answer: { type: field.type, value: null, guess, pNull, source } as ExtractionModelV4Answer,
-    currencyCode,
-  };
+function isDate(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-/** Where a value was read, as a UTF-16 range inside one text part of the state. */
-export function sourceOf(candidate: ExtractCandidate, parts: PartSpan[]): ExtractionModelV4Source | undefined {
-  const { start, end } = candidate;
-  if (start == null || end == null) return undefined;
+function probability(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' && value >= 0 && value <= 1 ? value : undefined;
+}
+
+/** A `[start, end)` code-point span into the joined state, as a UTF-16 range inside one text part. */
+export function sourceOf(span: Span, parts: PartSpan[]): ExtractionModelV4Source | undefined {
+  const start = span?.[0];
+  const end = span?.[1];
+  if (start == null || end == null || end <= start) return undefined;
   const part = parts.find(p => start >= p.start && end <= p.start + p.length);
   if (!part || !part.isText) return undefined;
   return {
@@ -345,48 +288,4 @@ export function utf16Offset(text: string, codePoints: number): number {
     seen++;
   }
   return units;
-}
-
-type DurationParts = { years: number; months: number; weeks: number; days: number; hours: number; minutes: number; seconds: number };
-
-export function parseIsoDuration(iso: string): DurationParts | undefined {
-  const t = iso.trim();
-  const num = '(\\d+(?:[.,]\\d+)?)';
-  const m = new RegExp(`^P(?:${num}Y)?(?:${num}M)?(?:${num}W)?(?:${num}D)?(?:T(?:${num}H)?(?:${num}M)?(?:${num}S)?)?$`).exec(t);
-  if (!m || t === 'P' || t.endsWith('T')) return undefined;
-  const n = (s?: string) => (s ? Number(s.replace(',', '.')) : 0);
-  return { years: n(m[1]), months: n(m[2]), weeks: n(m[3]), days: n(m[4]), hours: n(m[5]), minutes: n(m[6]), seconds: n(m[7]) };
-}
-
-/** Seconds in an ISO 8601 duration, with a month as 30 days and a year as 365. */
-export function isoDurationSeconds(iso: string): number | undefined {
-  const d = parseIsoDuration(iso);
-  if (!d) return undefined;
-  return (
-    d.years * SECONDS.years +
-    d.months * SECONDS.months +
-    d.weeks * SECONDS.weeks +
-    d.days * SECONDS.days +
-    d.hours * 3600 +
-    d.minutes * 60 +
-    d.seconds
-  );
-}
-
-/** An ISO 8601 duration in `unit`. Years and months convert exactly between each other (12 to a year). */
-export function durationIn(iso: string, unit: DurationUnit): number | undefined {
-  const d = parseIsoDuration(iso);
-  if (!d) return undefined;
-  if (unit === 'months' || unit === 'years') {
-    const rest = d.weeks * SECONDS.weeks + d.days * SECONDS.days + d.hours * 3600 + d.minutes * 60 + d.seconds;
-    const months = d.years * 12 + d.months + rest / SECONDS.months;
-    return unit === 'months' ? months : months / 12;
-  }
-  return isoDurationSeconds(iso)! / SECONDS[unit];
-}
-
-function round(value: number, decimals: number | undefined): number {
-  if (decimals == null) return value;
-  const f = 10 ** decimals;
-  return Math.round(value * f) / f;
 }

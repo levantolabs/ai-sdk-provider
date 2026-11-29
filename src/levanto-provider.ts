@@ -1,4 +1,4 @@
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { createOpenAICompatible, type MetadataExtractor } from '@ai-sdk/openai-compatible';
 import {
   NoSuchModelError,
   type Experimental_DecisionModelV4 as DecisionModelV4,
@@ -75,6 +75,7 @@ export function createLevanto(options: LevantoProviderSettings = {}): LevantoPro
     includeUsage: true,
     // Levanto accepts `response_format: json_schema`, so `Output.object` sends the schema.
     supportsStructuredOutputs: true,
+    metadataExtractor: costExtractor,
   });
 
   const config = (kind: string) => ({ provider: `levanto.${kind}`, baseURL, headers, fetch: options.fetch });
@@ -99,6 +100,28 @@ export function createLevanto(options: LevantoProviderSettings = {}): LevantoPro
 
   return provider as LevantoProvider;
 }
+
+/** The cost of a chat call in USD (`usage.cost`), as `providerMetadata.levanto.cost`. */
+function costOf(body: unknown): number | undefined {
+  const cost = (body as { usage?: { cost?: unknown } } | null)?.usage?.cost;
+  return typeof cost === 'number' ? cost : undefined;
+}
+
+const costExtractor: MetadataExtractor = {
+  extractMetadata: async ({ parsedBody }) => {
+    const cost = costOf(parsedBody);
+    return cost === undefined ? undefined : { levanto: { cost } };
+  },
+  createStreamExtractor: () => {
+    let cost: number | undefined;
+    return {
+      processChunk: chunk => {
+        cost = costOf(chunk) ?? cost;
+      },
+      buildMetadata: () => (cost === undefined ? undefined : { levanto: { cost } }),
+    };
+  },
+};
 
 /** The default provider: key from `LEVANTO_API_KEY`. */
 export const levanto = createLevanto();
