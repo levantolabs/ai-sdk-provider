@@ -52,7 +52,7 @@ const { answers } = await decide({
 });
 ```
 
-With an image, a choice takes 2 to 20 options and a score 2 to 10 levels. `tags`, `sort`, `grounding` and `reasoning` work on text only.
+With an image, a choice takes 2 to 20 options and a score 2 to 10 levels. `tags`, `sort` and `grounding` work on text only.
 
 ## Extraction
 
